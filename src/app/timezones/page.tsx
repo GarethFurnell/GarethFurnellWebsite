@@ -3,7 +3,7 @@ import TimezoneGlobe from '@/components/TimezoneGlobe';
 export const metadata = {
   title: 'World Timezones Globe | Gareth Furnell',
   description:
-    'Interactive 3D WebGL globe visualizing the 24 vertical UTC timezone meridians, real-time solar terminator, and live world clocks.',
+    'Interactive 3D WebGL globe visualizing the official international standard timezone boundaries, real-time solar terminator, and live world clocks.',
 };
 
 export default function TimezonesPage() {

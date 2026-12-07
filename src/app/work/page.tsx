@@ -34,7 +34,7 @@ export default function WorkPage() {
                     Three.js · WebGL · GLSL
                   </span>
                   <h3 className="text-xl sm:text-2xl font-semibold text-white">
-                    World Timezones 3D Meridian Globe
+                    World Timezones 3D Globe
                   </h3>
                 </div>
               </div>
@@ -42,12 +42,12 @@ export default function WorkPage() {
             </div>
 
             <p className="text-zinc-400 text-sm sm:text-base leading-relaxed mb-5">
-              Interactive 3D Earth visualizing the 24 vertical 15° UTC meridian slices, real-time solar terminator shader with night city lights, Natural Earth coastlines, and synchronized IANA world clocks.
+              Interactive 3D Earth visualizing the official international standard timezone boundaries, real-time solar terminator shader with night city lights, Natural Earth coastlines, and synchronized IANA world clocks.
             </p>
 
             <div className="flex flex-wrap gap-2 text-xs font-mono text-zinc-400">
               <span className="px-2.5 py-1 rounded-full bg-zinc-900 border border-zinc-800">
-                24 Vertical Meridians
+                International Borders
               </span>
               <span className="px-2.5 py-1 rounded-full bg-zinc-900 border border-zinc-800">
                 24h UTC Scrubber

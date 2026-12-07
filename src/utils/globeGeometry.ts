@@ -3,13 +3,16 @@ import { feature } from 'topojson-client';
 import countriesTopoJson from 'world-atlas/countries-110m.json';
 import landTopoJson from 'world-atlas/land-110m.json';
 import {
-  getBandBounds,
   latLonToVector3,
   WorldCity,
 } from './timezoneData';
-
-type LonLatPoint = [number, number];
-type LinearRing = LonLatPoint[];
+import type { CountryRecord } from './countrySearch';
+import {
+  DecodedPolygon,
+  getTimezoneBoundaryArcs,
+  getTimezoneFeatures,
+  LinearRing,
+} from './timezonePolygons';
 
 interface PolygonGeometry {
   type: 'Polygon';
@@ -89,13 +92,13 @@ function traceRingFill(
   ctx: CanvasRenderingContext2D,
   ring: LinearRing,
   width: number,
-  height: number
+  height: number,
+  offsetX = 0
 ) {
   if (ring.length < 3) return;
-  // Unwrap longitudes continuously inside a polygon ring so antimeridian-spanning rings fill cleanly
   let prevLon = ring[0][0];
   let unwrappedLon = prevLon;
-  ctx.moveTo(lonToCanvasX(unwrappedLon, width), latToCanvasY(ring[0][1], height));
+  ctx.moveTo(lonToCanvasX(unwrappedLon, width) + offsetX, latToCanvasY(ring[0][1], height));
 
   for (let i = 1; i < ring.length; i++) {
     const [rawLon, lat] = ring[i];
@@ -104,9 +107,61 @@ function traceRingFill(
     if (delta < -180) delta += 360;
     unwrappedLon += delta;
     prevLon = rawLon;
-    ctx.lineTo(lonToCanvasX(unwrappedLon, width), latToCanvasY(lat, height));
+    ctx.lineTo(lonToCanvasX(unwrappedLon, width) + offsetX, latToCanvasY(lat, height));
   }
   ctx.closePath();
+}
+
+function traceUnwrappedRing(
+  ctx: CanvasRenderingContext2D,
+  unwrappedRing: LinearRing,
+  width: number,
+  height: number,
+  offsetX = 0
+) {
+  if (unwrappedRing.length < 3) return;
+  ctx.moveTo(
+    lonToCanvasX(unwrappedRing[0][0], width) + offsetX,
+    latToCanvasY(unwrappedRing[0][1], height)
+  );
+  for (let i = 1; i < unwrappedRing.length; i++) {
+    ctx.lineTo(
+      lonToCanvasX(unwrappedRing[i][0], width) + offsetX,
+      latToCanvasY(unwrappedRing[i][1], height)
+    );
+  }
+  ctx.closePath();
+}
+
+function fillDecodedPolygon(
+  ctx: CanvasRenderingContext2D,
+  poly: DecodedPolygon,
+  width: number,
+  height: number,
+  fillStyle: string,
+  strokeStyle?: string,
+  lineWidth = 1.5
+) {
+  const offsets = [0];
+  if (poly.minLon < -180) offsets.push(width);
+  if (poly.maxLon > 180) offsets.push(-width);
+
+  ctx.fillStyle = fillStyle;
+  if (strokeStyle) {
+    ctx.strokeStyle = strokeStyle;
+    ctx.lineWidth = lineWidth;
+  }
+
+  for (const offsetX of offsets) {
+    ctx.beginPath();
+    for (const ring of poly.unwrappedRings) {
+      traceUnwrappedRing(ctx, ring, width, height, offsetX);
+    }
+    ctx.fill('evenodd');
+    if (strokeStyle) {
+      ctx.stroke();
+    }
+  }
 }
 
 function strokeRingSafe(
@@ -130,8 +185,36 @@ function strokeRingSafe(
   ctx.stroke();
 }
 
+/**
+ * Subdivides a geographic segment into <= 2-degree spherical steps so long lines hug the sphere cleanly.
+ */
+export function appendSubdividedArcSegments(
+  positions: number[],
+  lon1: number,
+  lat1: number,
+  lon2: number,
+  lat2: number,
+  radius: number
+) {
+  if (Math.abs(lon2 - lon1) > 180) return;
+
+  const clampedLat1 = THREE.MathUtils.clamp(lat1, -88.5, 88.5);
+  const clampedLat2 = THREE.MathUtils.clamp(lat2, -88.5, 88.5);
+  const span = Math.max(Math.abs(lon2 - lon1), Math.abs(clampedLat2 - clampedLat1));
+  const steps = Math.max(1, Math.ceil(span / 2));
+
+  let prev = latLonToVector3(clampedLat1, lon1, radius);
+  for (let s = 1; s <= steps; s++) {
+    const t = s / steps;
+    const lat = clampedLat1 + (clampedLat2 - clampedLat1) * t;
+    const lon = lon1 + (lon2 - lon1) * t;
+    const next = latLonToVector3(lat, lon, radius);
+    positions.push(prev.x, prev.y, prev.z, next.x, next.y, next.z);
+    prev = next;
+  }
+}
+
 const URBAN_CORRIDOR_CLUSTERS: Array<[number, number, number]> = [
-  // [lat, lon, intensity]
   [51.5, -0.1, 1.0], [48.8, 2.3, 1.0], [52.5, 13.4, 0.9], [45.4, 9.2, 0.9], [40.4, -3.7, 0.8],
   [55.7, 37.6, 0.9], [41.0, 29.0, 0.9], [30.0, 31.2, 0.95], [25.2, 55.3, 0.9], [24.7, 46.7, 0.8],
   [40.7, -74.0, 1.0], [42.3, -71.0, 0.9], [41.9, -87.6, 0.9], [38.9, -77.0, 0.85], [34.0, -118.2, 1.0],
@@ -146,7 +229,7 @@ const URBAN_CORRIDOR_CLUSTERS: Array<[number, number, number]> = [
 ];
 
 /**
- * Generates high-contrast Earth day and night city-light textures directly from Natural Earth TopoJSON.
+ * Generates Earth day and night city-lights textures with subtle Natural Earth timezone band tinting.
  */
 export function buildEarthTextures(cities: WorldCity[]): {
   dayTexture: THREE.CanvasTexture;
@@ -170,28 +253,11 @@ export function buildEarthTextures(cities: WorldCity[]): {
     ctx.fillStyle = oceanGrad;
     ctx.fillRect(0, 0, width, height);
 
-    // 2. Subtle ocean graticule every 15 deg longitude / 30 deg latitude
-    ctx.strokeStyle = 'rgba(56, 189, 248, 0.045)';
-    ctx.lineWidth = 1;
-    for (let lon = -180; lon <= 180; lon += 15) {
-      const x = lonToCanvasX(lon, width);
-      ctx.beginPath();
-      ctx.moveTo(x, 0);
-      ctx.lineTo(x, height);
-      ctx.stroke();
-    }
-    for (let lat = -60; lat <= 60; lat += 30) {
-      const y = latToCanvasY(lat, height);
-      ctx.beginPath();
-      ctx.moveTo(0, y);
-      ctx.lineTo(width, y);
-      ctx.stroke();
-    }
-
     const landPolygons = getLandPolygons();
     const countryPolygons = getCountryPolygons();
+    const tzFeatures = getTimezoneFeatures();
 
-    // 3. Landmass fill with subtle polar latitude shading
+    // 2. Landmass fill with subtle polar latitude shading
     const landGrad = ctx.createLinearGradient(0, 0, 0, height);
     landGrad.addColorStop(0, '#22425e');
     landGrad.addColorStop(0.11, '#183752');
@@ -208,8 +274,23 @@ export function buildEarthTextures(cities: WorldCity[]): {
       ctx.fill('evenodd');
     }
 
+    // 3. Subtle alternating band tint over Natural Earth standard timezone polygons
+    for (const feat of tzFeatures) {
+      const parity = Math.abs(Math.round(feat.zone * 4)) % 2;
+      const isFractional = !Number.isInteger(feat.zone);
+      const tint = isFractional
+        ? 'rgba(245, 158, 11, 0.045)'
+        : parity === 0
+          ? 'rgba(56, 189, 248, 0.042)'
+          : 'rgba(15, 23, 42, 0.09)';
+
+      for (const poly of feat.polygons) {
+        fillDecodedPolygon(ctx, poly, width, height, tint);
+      }
+    }
+
     // 4. Crisp country borders
-    ctx.strokeStyle = 'rgba(56, 189, 248, 0.16)';
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.2)';
     ctx.lineWidth = 0.85;
     for (const poly of countryPolygons) {
       for (const ring of poly) {
@@ -326,7 +407,7 @@ export function buildEarthDayNightMaterial(
         if (uEnableDayNight > 0.5) {
           float dayFactor = smoothstep(-0.14, 0.2, ndotl);
           vec3 litDay = dayColor * (0.85 + 0.35 * max(ndotl, 0.0));
-          vec3 litNight = dayColor * 0.22 + nightLights * 1.15;
+          vec3 litNight = dayColor * 0.24 + nightLights * 1.15;
           float twilight = exp(-pow((ndotl + 0.02) / 0.09, 2.0));
           vec3 twilightTint = mix(vec3(0.96, 0.62, 0.04), vec3(0.22, 0.74, 0.97), 0.35);
 
@@ -353,11 +434,7 @@ export function buildCoastlineSegments(radius: number): THREE.LineSegments {
       for (let i = 0; i < ring.length - 1; i++) {
         const [lon1, lat1] = ring[i];
         const [lon2, lat2] = ring[i + 1];
-        if (Math.abs(lon2 - lon1) > 180) continue;
-
-        const p1 = latLonToVector3(lat1, lon1, radius);
-        const p2 = latLonToVector3(lat2, lon2, radius);
-        positions.push(p1.x, p1.y, p1.z, p2.x, p2.y, p2.z);
+        appendSubdividedArcSegments(positions, lon1, lat1, lon2, lat2, radius);
       }
     }
   }
@@ -367,23 +444,20 @@ export function buildCoastlineSegments(radius: number): THREE.LineSegments {
   const material = new THREE.LineBasicMaterial({
     color: 0x38bdf8,
     transparent: true,
-    opacity: 0.42,
+    opacity: 0.4,
   });
 
   return new THREE.LineSegments(geometry, material);
 }
 
-export interface TimezoneMeridiansResult {
-  group: THREE.Group;
-  meridianLines: Map<number, THREE.Line>;
-  primeLine: THREE.Line;
-  dateLine: THREE.Line;
-}
-
-function buildMeridianArcGeometry(lonDeg: number, radius: number, segments = 64): THREE.BufferGeometry {
+function buildMeridianArcGeometry(
+  lonDeg: number,
+  radius: number,
+  minLat = -84,
+  maxLat = 84,
+  segments = 64
+): THREE.BufferGeometry {
   const points: THREE.Vector3[] = [];
-  const minLat = -84;
-  const maxLat = 84;
   for (let i = 0; i <= segments; i++) {
     const lat = minLat + ((maxLat - minLat) * i) / segments;
     points.push(latLonToVector3(lat, lonDeg, radius));
@@ -391,7 +465,7 @@ function buildMeridianArcGeometry(lonDeg: number, radius: number, segments = 64)
   return new THREE.BufferGeometry().setFromPoints(points);
 }
 
-function buildParallelRingGeometry(latDeg: number, radius: number, segments = 128): THREE.BufferGeometry {
+function buildParallelRingGeometry(latDeg: number, radius: number, segments = 144): THREE.BufferGeometry {
   const points: THREE.Vector3[] = [];
   for (let i = 0; i <= segments; i++) {
     const lon = -180 + (360 * i) / segments;
@@ -401,55 +475,72 @@ function buildParallelRingGeometry(latDeg: number, radius: number, segments = 12
 }
 
 /**
- * Builds the 24 vertical timezone boundary meridians (-172.5°..+172.5°),
- * Prime Meridian (0°), International Date Line (180°), and subtle reference parallels.
+ * Builds distorted Natural Earth international timezone boundary lines,
+ * the zigzagging International Date Line, dashed Prime Meridian, and reference parallels.
  */
-export function buildTimezoneMeridians(radius: number): TimezoneMeridiansResult {
+export function buildInternationalTimezoneLines(radius: number): THREE.Group {
   const group = new THREE.Group();
-  const meridianLines = new Map<number, THREE.Line>();
+  const { allBorders, dateLineBorders } = getTimezoneBoundaryArcs();
 
-  // 24 vertical timezone boundaries spaced every 15 degrees from -172.5 to +172.5
-  for (let i = 0; i < 24; i++) {
-    const boundaryLon = -172.5 + i * 15;
-    const geometry = buildMeridianArcGeometry(boundaryLon, radius, 64);
-    const material = new THREE.LineBasicMaterial({
-      color: 0x38bdf8,
-      transparent: true,
-      opacity: 0.3,
-    });
-    const line = new THREE.Line(geometry, material);
-    line.userData.boundaryLon = boundaryLon;
-    meridianLines.set(boundaryLon, line);
-    group.add(line);
+  // 1. All international standard timezone borders (subdivided <= 2° to hug the 3D sphere)
+  const borderPositions: number[] = [];
+  for (const arc of allBorders) {
+    for (let i = 0; i < arc.length - 1; i++) {
+      const [lon1, lat1] = arc[i];
+      const [lon2, lat2] = arc[i + 1];
+      appendSubdividedArcSegments(borderPositions, lon1, lat1, lon2, lat2, radius);
+    }
   }
-
-  // Prime Meridian (0° / UTC+0)
-  const primeGeometry = buildMeridianArcGeometry(0, radius + 0.15, 72);
-  const primeMaterial = new THREE.LineBasicMaterial({
-    color: 0x34d399,
+  const borderGeo = new THREE.BufferGeometry();
+  borderGeo.setAttribute('position', new THREE.Float32BufferAttribute(borderPositions, 3));
+  const borderMat = new THREE.LineBasicMaterial({
+    color: 0x38bdf8,
     transparent: true,
-    opacity: 0.72,
+    opacity: 0.52,
   });
-  const primeLine = new THREE.Line(primeGeometry, primeMaterial);
-  group.add(primeLine);
+  group.add(new THREE.LineSegments(borderGeo, borderMat));
 
-  // International Date Line (180° / UTC±12)
-  const dateGeometry = buildMeridianArcGeometry(180, radius + 0.15, 72);
-  const dateMaterial = new THREE.LineBasicMaterial({
+  // 2. Zigzagging International Date Line (plus polar 180° extensions)
+  const idlPositions: number[] = [];
+  for (const arc of dateLineBorders) {
+    for (let i = 0; i < arc.length - 1; i++) {
+      const [lon1, lat1] = arc[i];
+      const [lon2, lat2] = arc[i + 1];
+      appendSubdividedArcSegments(idlPositions, lon1, lat1, lon2, lat2, radius + 0.14);
+    }
+  }
+  appendSubdividedArcSegments(idlPositions, 180, -84, 180, -51, radius + 0.14);
+  appendSubdividedArcSegments(idlPositions, 180, 75, 180, 84, radius + 0.14);
+
+  const idlGeo = new THREE.BufferGeometry();
+  idlGeo.setAttribute('position', new THREE.Float32BufferAttribute(idlPositions, 3));
+  const idlMat = new THREE.LineBasicMaterial({
     color: 0xf59e0b,
     transparent: true,
-    opacity: 0.78,
+    opacity: 0.85,
   });
-  const dateLine = new THREE.Line(dateGeometry, dateMaterial);
-  group.add(dateLine);
+  group.add(new THREE.LineSegments(idlGeo, idlMat));
 
-  // Reference parallels: Equator, Tropics (±23.44°), Polar Cap Rings (±84°)
+  // 3. Prime Meridian (0°) subtle emerald dashed reference line
+  const primeGeo = buildMeridianArcGeometry(0, radius + 0.12, -84, 84, 72);
+  const primeMat = new THREE.LineDashedMaterial({
+    color: 0x34d399,
+    transparent: true,
+    opacity: 0.58,
+    dashSize: 2.2,
+    gapSize: 1.8,
+  });
+  const primeLine = new THREE.Line(primeGeo, primeMat);
+  primeLine.computeLineDistances();
+  group.add(primeLine);
+
+  // 4. Reference parallels: Equator, Tropics (±23.44°), Polar Cap Rings (±84°)
   const parallels: Array<{ lat: number; opacity: number; dashed: boolean }> = [
-    { lat: 0, opacity: 0.24, dashed: false },
-    { lat: 23.44, opacity: 0.14, dashed: true },
-    { lat: -23.44, opacity: 0.14, dashed: true },
-    { lat: 84, opacity: 0.18, dashed: false },
-    { lat: -84, opacity: 0.18, dashed: false },
+    { lat: 0, opacity: 0.22, dashed: false },
+    { lat: 23.44, opacity: 0.12, dashed: true },
+    { lat: -23.44, opacity: 0.12, dashed: true },
+    { lat: 84, opacity: 0.16, dashed: false },
+    { lat: -84, opacity: 0.16, dashed: false },
   ];
 
   for (const parallel of parallels) {
@@ -475,88 +566,251 @@ export function buildTimezoneMeridians(radius: number): TimezoneMeridiansResult 
     }
   }
 
-  return { group, meridianLines, primeLine, dateLine };
+  return group;
 }
 
 /**
- * Updates vertical timezone boundary meridian colors/opacities to accentuate hovered & selected bands.
+ * Optional geometric 15-degree solar meridian grid for comparing solar vs political timezones.
  */
-export function updateMeridianHighlights(
-  meridianLines: Map<number, THREE.Line>,
-  selectedOffset: number,
-  hoveredOffset: number | null
-) {
-  const selectedBounds = getBandBounds(selectedOffset);
-  const hoveredBounds = hoveredOffset !== null ? getBandBounds(hoveredOffset) : null;
-
-  meridianLines.forEach((line, boundaryLon) => {
-    const mat = line.material as THREE.LineBasicMaterial;
-    const isSelectedEdge =
-      Math.abs(boundaryLon - selectedBounds.minLon) < 0.01 ||
-      Math.abs(boundaryLon - selectedBounds.maxLon) < 0.01;
-    const isHoveredEdge =
-      hoveredBounds !== null &&
-      (Math.abs(boundaryLon - hoveredBounds.minLon) < 0.01 ||
-        Math.abs(boundaryLon - hoveredBounds.maxLon) < 0.01);
-
-    if (isSelectedEdge) {
-      mat.color.setHex(0x60a5fa);
-      mat.opacity = 0.95;
-    } else if (isHoveredEdge) {
-      mat.color.setHex(0x7dd3fc);
-      mat.opacity = 0.72;
-    } else {
-      mat.color.setHex(0x38bdf8);
-      mat.opacity = 0.28;
-    }
-  });
+export function buildSolarReferenceMeridians(radius: number): THREE.Group {
+  const group = new THREE.Group();
+  for (let i = 0; i < 24; i++) {
+    const boundaryLon = -172.5 + i * 15;
+    const geometry = buildMeridianArcGeometry(boundaryLon, radius, -84, 84, 64);
+    const material = new THREE.LineDashedMaterial({
+      color: 0x94a3b8,
+      transparent: true,
+      opacity: 0.26,
+      dashSize: 1.8,
+      gapSize: 2.2,
+    });
+    const line = new THREE.Line(geometry, material);
+    line.computeLineDistances();
+    group.add(line);
+  }
+  return group;
 }
 
-function buildWedgeGeometry(offset: number, radius: number): THREE.SphereGeometry {
-  const { phiStart, phiLength } = getBandBounds(offset);
-  return new THREE.SphereGeometry(
-    radius,
-    12,
-    48,
-    phiStart,
-    phiLength,
-    THREE.MathUtils.degToRad(6),
-    THREE.MathUtils.degToRad(168)
-  );
+export interface TimezoneOverlayLayer {
+  mesh: THREE.Mesh;
+  canvas: HTMLCanvasElement;
+  texture: THREE.CanvasTexture;
 }
 
 /**
- * Creates a spherical vertical timezone slice mesh spanning [-84°, +84°] latitude.
+ * Creates a transparent spherical overlay layer for dynamic Natural Earth timezone polygon highlighting.
  */
-export function createTimezoneWedge(
-  offset: number,
-  radius: number,
-  color: number,
-  opacity: number
-): THREE.Mesh {
-  const geometry = buildWedgeGeometry(offset, radius);
+export function createTimezoneOverlayLayer(radius: number): TimezoneOverlayLayer {
+  const canvas = document.createElement('canvas');
+  canvas.width = 2048;
+  canvas.height = 1024;
+
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  texture.anisotropy = 8;
+
+  const geometry = new THREE.SphereGeometry(radius, 96, 64);
   const material = new THREE.MeshBasicMaterial({
-    color,
+    map: texture,
     transparent: true,
-    opacity,
-    side: THREE.DoubleSide,
     depthWrite: false,
-    blending: THREE.AdditiveBlending,
   });
-  return new THREE.Mesh(geometry, material);
+
+  const mesh = new THREE.Mesh(geometry, material);
+  return { mesh, canvas, texture };
 }
 
 /**
- * Rebuilds a timezone wedge mesh's geometry for a new offset while disposing the old GPU buffer.
+ * Redraws the exact Natural Earth polygons for hovered and selected standard timezones onto the overlay texture.
  */
-export function updateTimezoneWedgeGeometry(
-  mesh: THREE.Mesh,
-  offset: number,
+export function updateTimezoneOverlayTexture(
+  overlay: TimezoneOverlayLayer,
+  selectedZone: number,
+  hoveredZone: number | null
+) {
+  const ctx = overlay.canvas.getContext('2d');
+  if (!ctx) return;
+
+  const width = overlay.canvas.width;
+  const height = overlay.canvas.height;
+  ctx.clearRect(0, 0, width, height);
+
+  const tzFeatures = getTimezoneFeatures();
+
+  if (hoveredZone !== null && Math.abs(hoveredZone - selectedZone) > 0.001) {
+    for (const feat of tzFeatures) {
+      if (Math.abs(feat.zone - hoveredZone) > 0.001) continue;
+      for (const poly of feat.polygons) {
+        fillDecodedPolygon(
+          ctx,
+          poly,
+          width,
+          height,
+          'rgba(56, 189, 248, 0.22)',
+          'rgba(125, 211, 252, 0.55)',
+          1.25
+        );
+      }
+    }
+  }
+
+  for (const feat of tzFeatures) {
+    if (Math.abs(feat.zone - selectedZone) > 0.001) continue;
+    for (const poly of feat.polygons) {
+      fillDecodedPolygon(
+        ctx,
+        poly,
+        width,
+        height,
+        'rgba(59, 130, 246, 0.36)',
+        'rgba(147, 197, 253, 0.92)',
+        1.8
+      );
+    }
+  }
+
+  overlay.texture.needsUpdate = true;
+}
+
+/**
+ * Creates a LineSegments object for rendering the razor-sharp 3D perimeter of the selected timezone.
+ */
+export function createSelectedZoneBorder(): THREE.LineSegments {
+  const geometry = new THREE.BufferGeometry();
+  const material = new THREE.LineBasicMaterial({
+    color: 0x93c5fd,
+    transparent: true,
+    opacity: 0.95,
+  });
+  return new THREE.LineSegments(geometry, material);
+}
+
+/**
+ * Projects the active timezone's exact polygon rings onto the sphere perimeter, disposing previous geometry.
+ */
+export function updateSelectedZoneBorder(
+  lineSegments: THREE.LineSegments,
+  selectedZone: number,
   radius: number
 ) {
-  const oldGeometry = mesh.geometry;
-  mesh.geometry = buildWedgeGeometry(offset, radius);
+  const tzFeatures = getTimezoneFeatures();
+  const positions: number[] = [];
+
+  for (const feat of tzFeatures) {
+    if (Math.abs(feat.zone - selectedZone) > 0.001) continue;
+    for (const poly of feat.polygons) {
+      for (const ring of poly.rings) {
+        for (let i = 0; i < ring.length - 1; i++) {
+          const [lon1, lat1] = ring[i];
+          const [lon2, lat2] = ring[i + 1];
+          // Skip internal antimeridian split edges of Pacific zones (except polar caps)
+          if (
+            Math.abs(Math.abs(lon1) - 180) < 0.05 &&
+            Math.abs(Math.abs(lon2) - 180) < 0.05 &&
+            lat1 > -51 &&
+            lat1 < 75 &&
+            lat2 > -51 &&
+            lat2 < 75
+          ) {
+            continue;
+          }
+          appendSubdividedArcSegments(positions, lon1, lat1, lon2, lat2, radius);
+        }
+      }
+    }
+  }
+
+  const nextGeometry = new THREE.BufferGeometry();
+  nextGeometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  const oldGeometry = lineSegments.geometry;
+  lineSegments.geometry = nextGeometry;
   oldGeometry.dispose();
+}
+
+export interface CountryHighlightLayer {
+  group: THREE.Group;
+  borderLines: THREE.LineSegments;
+  beaconRing: THREE.Mesh;
+}
+
+/**
+ * Creates the 3D emerald outline & beacon ring layer for highlighting a searched country.
+ */
+export function createCountryHighlightLayer(): CountryHighlightLayer {
+  const group = new THREE.Group();
+
+  const borderGeo = new THREE.BufferGeometry();
+  const borderMat = new THREE.LineBasicMaterial({
+    color: 0x34d399,
+    transparent: true,
+    opacity: 0.98,
+  });
+  const borderLines = new THREE.LineSegments(borderGeo, borderMat);
+  borderLines.visible = false;
+  group.add(borderLines);
+
+  const ringGeo = new THREE.RingGeometry(1.6, 2.4, 32);
+  const ringMat = new THREE.MeshBasicMaterial({
+    color: 0x34d399,
+    side: THREE.DoubleSide,
+    transparent: true,
+    opacity: 0.92,
+    depthWrite: false,
+  });
+  const beaconRing = new THREE.Mesh(ringGeo, ringMat);
+  beaconRing.visible = false;
+  group.add(beaconRing);
+
+  return { group, borderLines, beaconRing };
+}
+
+/**
+ * Updates the 3D country highlight outline (or beacon ring for point-only micro-states).
+ */
+export function updateCountryHighlight(
+  layer: CountryHighlightLayer,
+  country: CountryRecord | null,
+  radius: number
+) {
+  const oldGeo = layer.borderLines.geometry;
+
+  if (!country) {
+    layer.borderLines.geometry = new THREE.BufferGeometry();
+    layer.borderLines.visible = false;
+    layer.beaconRing.visible = false;
+    oldGeo.dispose();
+    return;
+  }
+
+  if (country.polygons.length > 0) {
+    const positions: number[] = [];
+    for (const poly of country.polygons) {
+      for (const ring of poly) {
+        for (let i = 0; i < ring.length - 1; i++) {
+          const [lon1, lat1] = ring[i];
+          const [lon2, lat2] = ring[i + 1];
+          appendSubdividedArcSegments(positions, lon1, lat1, lon2, lat2, radius);
+        }
+      }
+    }
+    const nextGeo = new THREE.BufferGeometry();
+    nextGeo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    layer.borderLines.geometry = nextGeo;
+    layer.borderLines.visible = true;
+    layer.beaconRing.visible = false;
+    oldGeo.dispose();
+    return;
+  }
+
+  layer.borderLines.geometry = new THREE.BufferGeometry();
+  layer.borderLines.visible = false;
+  oldGeo.dispose();
+
+  const surfacePos = latLonToVector3(country.focusLat, country.focusLon, radius + 0.22);
+  const lookTarget = latLonToVector3(country.focusLat, country.focusLon, radius + 20);
+  layer.beaconRing.position.copy(surfacePos);
+  layer.beaconRing.lookAt(lookTarget);
+  layer.beaconRing.visible = true;
 }
 
 export interface UtcLabelSpriteEntry {
@@ -670,6 +924,12 @@ export function buildUtcLabelSprites(radius: number): {
   return { group, entries };
 }
 
+function normalizeSpriteMatchOffset(offset: number | null): number | null {
+  if (offset === null) return null;
+  if (offset === -12 || offset === 13 || offset === 14) return 12;
+  return offset;
+}
+
 /**
  * Updates UTC label sprite visuals (highlight state + front/back hemisphere opacity fade).
  */
@@ -679,14 +939,14 @@ export function updateUtcLabelSprites(
   selectedOffset: number,
   hoveredOffset: number | null
 ) {
-  const effectiveSelected = selectedOffset === -12 ? 12 : selectedOffset;
-  const effectiveHovered = hoveredOffset === -12 ? 12 : hoveredOffset;
+  const effectiveSelected = normalizeSpriteMatchOffset(selectedOffset);
+  const effectiveHovered = normalizeSpriteMatchOffset(hoveredOffset);
 
   for (const entry of entries) {
     const nextState: 'default' | 'hovered' | 'selected' =
-      entry.offset === effectiveSelected
+      effectiveSelected !== null && Math.abs(entry.offset - effectiveSelected) < 0.001
         ? 'selected'
-        : entry.offset === effectiveHovered
+        : effectiveHovered !== null && Math.abs(entry.offset - effectiveHovered) < 0.001
           ? 'hovered'
           : 'default';
 

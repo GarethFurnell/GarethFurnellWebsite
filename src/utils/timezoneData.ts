@@ -10,11 +10,15 @@ export interface FractionalZoneNote {
 export interface TimezoneBand {
   offset: number;
   label: string;
+  shortLabel: string;
   offsetStr: string;
   regionName: string;
   centerLon: number;
+  focusLat: number;
+  focusLon: number;
   minLon: number;
   maxLon: number;
+  isFractional: boolean;
   fractionalZones?: FractionalZoneNote[];
 }
 
@@ -73,23 +77,24 @@ export function lonToUtcOffset(lonDeg: number): number {
 }
 
 /**
- * Returns longitude bounds and Three.js SphereGeometry phiStart/phiLength for a UTC band [-12, +12].
+ * Returns longitude bounds and Three.js SphereGeometry phiStart/phiLength for a nominal UTC band [-12, +12].
  */
 export function getBandBounds(offset: number): BandBounds {
+  const clamped = Math.max(-12, Math.min(12, Math.round(offset)));
   let minLon: number;
   let maxLon: number;
   let centerLon: number;
 
-  if (offset === 12) {
+  if (clamped === 12) {
     minLon = 172.5;
     maxLon = 180;
     centerLon = 176.25;
-  } else if (offset === -12) {
+  } else if (clamped === -12) {
     minLon = -180;
     maxLon = -172.5;
     centerLon = -176.25;
   } else {
-    centerLon = offset * 15;
+    centerLon = clamped * 15;
     minLon = centerLon - 7.5;
     maxLon = centerLon + 7.5;
   }
@@ -122,16 +127,36 @@ export function getSolarDirection(date: Date): {
   return { sunDir, solarLat, solarLon };
 }
 
+function splitOffsetHoursMinutes(offset: number): {
+  sign: string;
+  hours: number;
+  minutes: number;
+} {
+  const totalMinutes = Math.round(Math.abs(offset) * 60);
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  const sign = offset < 0 ? '-' : '+';
+  return { sign, hours, minutes };
+}
+
 export function formatOffsetLabel(offset: number): string {
-  if (offset === 0) return 'UTC+0';
-  return offset > 0 ? `UTC+${offset}` : `UTC${offset}`;
+  if (Math.abs(offset) < 0.001) return 'UTC+0';
+  const { sign, hours, minutes } = splitOffsetHoursMinutes(offset);
+  if (minutes === 0) return `UTC${sign}${hours}`;
+  return `UTC${sign}${hours}:${minutes.toString().padStart(2, '0')}`;
+}
+
+export function formatOffsetShort(offset: number): string {
+  if (Math.abs(offset) < 0.001) return 'UTC 0';
+  const { sign, hours, minutes } = splitOffsetHoursMinutes(offset);
+  if (minutes === 0) return `${sign}${hours}`;
+  return `${sign}${hours}:${minutes.toString().padStart(2, '0')}`;
 }
 
 export function formatOffsetFull(offset: number): string {
-  if (offset === 0) return 'UTC±00:00';
-  const sign = offset > 0 ? '+' : '-';
-  const abs = Math.abs(offset).toString().padStart(2, '0');
-  return `UTC${sign}${abs}:00`;
+  if (Math.abs(offset) < 0.001) return 'UTC±00:00';
+  const { sign, hours, minutes } = splitOffsetHoursMinutes(offset);
+  return `UTC${sign}${hours.toString().padStart(2, '0')}:${minutes.toString().padStart(2, '0')}`;
 }
 
 export function formatLongitudeSpan(minLon: number, maxLon: number): string {
@@ -144,66 +169,158 @@ export function formatLongitudeSpan(minLon: number, maxLon: number): string {
   return `${fmt(minLon)} – ${fmt(maxLon)}`;
 }
 
-const BAND_REGION_NAMES: Record<number, string> = {
-  [-12]: 'Baker & Howland Islands (IDL West)',
-  [-11]: 'American Samoa & Niue',
-  [-10]: 'Hawaii & French Polynesia',
-  [-9]: 'Alaska & Gambier Islands',
-  [-8]: 'US Pacific & Yukon',
-  [-7]: 'Mountain North America',
-  [-6]: 'Central Americas & Mexico',
-  [-5]: 'Eastern North America & Andes',
-  [-4]: 'Atlantic Americas & Caribbean',
-  [-3]: 'Brazil, Argentina & Greenland',
-  [-2]: 'Mid-Atlantic & South Georgia',
-  [-1]: 'Azores & Cabo Verde',
-  [0]: 'Prime Meridian · UK & West Africa',
-  [1]: 'Central Europe & West-Central Africa',
-  [2]: 'Southern Africa & Eastern Europe',
-  [3]: 'East Africa, Arabia & Moscow',
-  [4]: 'Gulf, Caucasus & Seychelles',
-  [5]: 'Pakistan, West Asia & Maldives',
-  [6]: 'Bangladesh & Central Asia',
-  [7]: 'Indochina & Western Indonesia',
-  [8]: 'China, Singapore & Western Australia',
-  [9]: 'Japan, Korea & Eastern Indonesia',
-  [10]: 'Eastern Australia & Papua New Guinea',
-  [11]: 'Solomon Islands & New Caledonia',
-  [12]: 'New Zealand, Fiji & Kamchatka (IDL East)',
+interface ZoneMetadata {
+  regionName: string;
+  focusLat: number;
+  focusLon: number;
+  fractionalZones?: FractionalZoneNote[];
+}
+
+const ZONE_METADATA: Record<string, ZoneMetadata> = {
+  '-12': { regionName: 'Baker & Howland Islands (IDL West)', focusLat: 0, focusLon: -176.25 },
+  '-11': { regionName: 'American Samoa, Niue & Midway', focusLat: -14, focusLon: -170 },
+  '-10': {
+    regionName: 'Hawaii, Aleutians & French Polynesia',
+    focusLat: 18,
+    focusLon: -156,
+    fractionalZones: [{ name: 'Marquesas Islands', offsetStr: 'UTC-09:30' }],
+  },
+  '-9.5': { regionName: 'Marquesas Islands (French Polynesia)', focusLat: -9, focusLon: -139.5 },
+  '-9': { regionName: 'Alaska & Gambier Islands', focusLat: 56, focusLon: -148 },
+  '-8': { regionName: 'US Pacific, British Columbia & Baja', focusLat: 38, focusLon: -120 },
+  '-7': { regionName: 'Mountain North America & Sonora', focusLat: 40, focusLon: -108 },
+  '-6': { regionName: 'Central North America & Mexico', focusLat: 30, focusLon: -94 },
+  '-5': { regionName: 'US/Canada East, Colombia & Peru', focusLat: 20, focusLon: -76 },
+  '-4.5': { regionName: 'Venezuela (Legacy NE Polygon)', focusLat: 8, focusLon: -66 },
+  '-4': {
+    regionName: 'Atlantic Americas, Caribbean & Chile',
+    focusLat: 5,
+    focusLon: -65,
+    fractionalZones: [{ name: 'Newfoundland', offsetStr: 'UTC-03:30' }],
+  },
+  '-3.5': { regionName: 'Newfoundland & Labrador', focusLat: 48.5, focusLon: -55.5 },
+  '-3': { regionName: 'Brazil, Argentina, Uruguay & Greenland', focusLat: -20, focusLon: -52 },
+  '-2': { regionName: 'Fernando de Noronha & South Georgia', focusLat: -35, focusLon: -34 },
+  '-1': { regionName: 'Azores, Cabo Verde & East Greenland', focusLat: 25, focusLon: -25 },
+  '0': { regionName: 'UK, Ireland, Portugal, Iceland & West Africa', focusLat: 30, focusLon: -5 },
+  '1': { regionName: 'Western/Central Europe & West-Central Africa', focusLat: 32, focusLon: 10 },
+  '2': { regionName: 'South Africa, Namibia, Egypt & Eastern Europe', focusLat: -5, focusLon: 24 },
+  '3': {
+    regionName: 'East Africa, Arabia, Belarus & Western Russia',
+    focusLat: 22,
+    focusLon: 40,
+    fractionalZones: [{ name: 'Iran', offsetStr: 'UTC+03:30' }],
+  },
+  '3.5': { regionName: 'Iran Standard Time', focusLat: 32.5, focusLon: 53.5 },
+  '4': {
+    regionName: 'UAE, Oman, Caucasus & Samara',
+    focusLat: 28,
+    focusLon: 54,
+    fractionalZones: [{ name: 'Afghanistan', offsetStr: 'UTC+04:30' }],
+  },
+  '4.5': { regionName: 'Afghanistan Standard Time', focusLat: 33.9, focusLon: 66 },
+  '5': {
+    regionName: 'Pakistan, Uzbekistan, Urals & Maldives',
+    focusLat: 35,
+    focusLon: 66,
+    fractionalZones: [
+      { name: 'India & Sri Lanka', offsetStr: 'UTC+05:30' },
+      { name: 'Nepal', offsetStr: 'UTC+05:45' },
+    ],
+  },
+  '5.5': { regionName: 'India & Sri Lanka Standard Time', focusLat: 21, focusLon: 79 },
+  '5.75': { regionName: 'Nepal Standard Time', focusLat: 28.2, focusLon: 84.2 },
+  '6': {
+    regionName: 'Bangladesh, Bhutan, Kyrgyzstan & Omsk',
+    focusLat: 34,
+    focusLon: 82,
+    fractionalZones: [{ name: 'Myanmar & Cocos Islands', offsetStr: 'UTC+06:30' }],
+  },
+  '6.5': { regionName: 'Myanmar & Cocos (Keeling) Islands', focusLat: 20, focusLon: 96.2 },
+  '7': { regionName: 'Thailand, Vietnam, West Indonesia & Krasnoyarsk', focusLat: 14, focusLon: 103 },
+  '8': {
+    regionName: 'All of China, Singapore, Malaysia & W. Australia',
+    focusLat: 24,
+    focusLon: 112,
+    fractionalZones: [{ name: 'Eucla (W. Australia)', offsetStr: 'UTC+08:45' }],
+  },
+  '8.75': { regionName: 'Eucla / Central Western Australia', focusLat: -31.7, focusLon: 128.9 },
+  '9': {
+    regionName: 'Japan, South Korea, East Indonesia & Yakutsk',
+    focusLat: 34,
+    focusLon: 133,
+    fractionalZones: [{ name: 'Central Australia (Adelaide / Darwin)', offsetStr: 'UTC+09:30' }],
+  },
+  '9.5': { regionName: 'Central Australia (South Australia & NT)', focusLat: -25, focusLon: 134.5 },
+  '10': {
+    regionName: 'Eastern Australia, Papua New Guinea & Vladivostok',
+    focusLat: -24,
+    focusLon: 147,
+    fractionalZones: [{ name: 'Lord Howe Island', offsetStr: 'UTC+10:30' }],
+  },
+  '10.5': { regionName: 'Lord Howe Island', focusLat: -31.5, focusLon: 159.1 },
+  '11': { regionName: 'Solomon Islands, Vanuatu, New Caledonia & Magadan', focusLat: -16, focusLon: 164 },
+  '11.5': { regionName: 'Norfolk Island (Legacy NE Polygon)', focusLat: -29, focusLon: 168 },
+  '12': {
+    regionName: 'New Zealand, Fiji & Kamchatka (IDL East)',
+    focusLat: -25,
+    focusLon: 174,
+    fractionalZones: [{ name: 'Chatham Islands', offsetStr: 'UTC+12:45' }],
+  },
+  '12.75': { regionName: 'Chatham Islands (New Zealand)', focusLat: -43.9, focusLon: -176.5 },
+  '13': { regionName: 'Samoa, Tonga & Phoenix Islands', focusLat: -16, focusLon: -173 },
+  '14': { regionName: 'Line Islands / Kiritimati (First to New Day)', focusLat: 1.9, focusLon: -157.4 },
 };
 
-const BAND_FRACTIONAL_NOTES: Record<number, FractionalZoneNote[]> = {
-  [-10]: [{ name: 'Marquesas Islands', offsetStr: 'UTC-09:30' }],
-  [-4]: [{ name: 'Newfoundland', offsetStr: 'UTC-03:30' }],
-  [3]: [{ name: 'Iran', offsetStr: 'UTC+03:30' }],
-  [4]: [{ name: 'Afghanistan', offsetStr: 'UTC+04:30' }],
-  [5]: [
-    { name: 'India & Sri Lanka', offsetStr: 'UTC+05:30' },
-    { name: 'Nepal', offsetStr: 'UTC+05:45' },
-  ],
-  [6]: [
-    { name: 'Myanmar & Cocos Islands', offsetStr: 'UTC+06:30' },
-  ],
-  [9]: [
-    { name: 'Central Australia (Adelaide / Darwin)', offsetStr: 'UTC+09:30' },
-  ],
-  [12]: [{ name: 'Chatham Islands', offsetStr: 'UTC+12:45' }],
-};
+const ALL_STANDARD_OFFSETS: number[] = [
+  -12, -11, -10, -9.5, -9, -8, -7, -6, -5, -4.5, -4, -3.5, -3, -2, -1, 0,
+  1, 2, 3, 3.5, 4, 4.5, 5, 5.5, 5.75, 6, 6.5, 7, 8, 8.75, 9, 9.5, 10, 10.5,
+  11, 11.5, 12, 12.75, 13, 14,
+];
 
-export const TIMEZONE_BANDS: TimezoneBand[] = Array.from({ length: 25 }, (_, index) => {
-  const offset = index - 12;
+function wrapLon180(lon: number): number {
+  let wrapped = ((lon + 180) % 360 + 360) % 360 - 180;
+  if (wrapped === -180 && lon > 0) wrapped = 180;
+  return wrapped;
+}
+
+export const TIMEZONE_BANDS: TimezoneBand[] = ALL_STANDARD_OFFSETS.map((offset) => {
+  const meta = ZONE_METADATA[String(offset)];
+  const nominalCenter = wrapLon180(offset * 15);
   const bounds = getBandBounds(offset);
+  const isFractional = !Number.isInteger(offset);
+
   return {
     offset,
     label: formatOffsetLabel(offset),
+    shortLabel: formatOffsetShort(offset),
     offsetStr: formatOffsetFull(offset),
-    regionName: BAND_REGION_NAMES[offset] ?? `Meridian ${offset * 15}°`,
-    centerLon: bounds.centerLon,
+    regionName: meta?.regionName ?? `Standard ${formatOffsetLabel(offset)}`,
+    centerLon: meta?.focusLon ?? nominalCenter,
+    focusLat: meta?.focusLat ?? 18,
+    focusLon: meta?.focusLon ?? nominalCenter,
     minLon: bounds.minLon,
     maxLon: bounds.maxLon,
-    fractionalZones: BAND_FRACTIONAL_NOTES[offset],
+    isFractional,
+    fractionalZones: meta?.fractionalZones,
   };
 });
+
+export const PRIMARY_TIMEZONE_BANDS: TimezoneBand[] = TIMEZONE_BANDS.filter(
+  (b) => !b.isFractional
+);
+
+export const FEATURED_FRACTIONAL_OFFSETS = [-9.5, -3.5, 3.5, 4.5, 5.5, 5.75, 6.5, 9.5];
+
+export const FEATURED_FRACTIONAL_BANDS: TimezoneBand[] = TIMEZONE_BANDS.filter((b) =>
+  FEATURED_FRACTIONAL_OFFSETS.includes(b.offset)
+);
+
+export function findTimezoneBand(offset: number): TimezoneBand {
+  const exact = TIMEZONE_BANDS.find((b) => Math.abs(b.offset - offset) < 0.001);
+  if (exact) return exact;
+  return TIMEZONE_BANDS.find((b) => b.offset === 0) ?? TIMEZONE_BANDS[0];
+}
 
 export const WORLD_CITIES: WorldCity[] = [
   { id: 'pago-pago', name: 'Pago Pago', country: 'American Samoa', lat: -14.2756, lon: -170.702, bandOffset: -11, iana: 'Pacific/Pago_Pago', tier: 2 },
@@ -217,39 +334,49 @@ export const WORLD_CITIES: WorldCity[] = [
   { id: 'lima', name: 'Lima', country: 'Peru', lat: -12.0464, lon: -77.0428, bandOffset: -5, iana: 'America/Lima', tier: 2 },
   { id: 'santiago', name: 'Santiago', country: 'Chile', lat: -33.4489, lon: -70.6693, bandOffset: -4, iana: 'America/Santiago', tier: 1 },
   { id: 'halifax', name: 'Halifax', country: 'Canada', lat: 44.6488, lon: -63.5752, bandOffset: -4, iana: 'America/Halifax', tier: 2 },
+  { id: 'st-johns', name: "St. John's", country: 'Canada', lat: 47.5615, lon: -52.7126, bandOffset: -3.5, iana: 'America/St_Johns', tier: 2 },
   { id: 'sao-paulo', name: 'São Paulo', country: 'Brazil', lat: -23.5505, lon: -46.6333, bandOffset: -3, iana: 'America/Sao_Paulo', tier: 1 },
   { id: 'buenos-aires', name: 'Buenos Aires', country: 'Argentina', lat: -34.6037, lon: -58.3816, bandOffset: -3, iana: 'America/Argentina/Buenos_Aires', tier: 2 },
   { id: 'south-georgia', name: 'Grytviken', country: 'South Georgia', lat: -54.2811, lon: -36.5092, bandOffset: -2, iana: 'Atlantic/South_Georgia', tier: 2 },
   { id: 'praia', name: 'Praia', country: 'Cabo Verde', lat: 14.933, lon: -23.5133, bandOffset: -1, iana: 'Atlantic/Cape_Verde', tier: 2 },
   { id: 'azores', name: 'Ponta Delgada', country: 'Azores', lat: 37.7412, lon: -25.6756, bandOffset: -1, iana: 'Atlantic/Azores', tier: 2 },
   { id: 'london', name: 'London', country: 'United Kingdom', lat: 51.5072, lon: -0.1276, bandOffset: 0, iana: 'Europe/London', tier: 1 },
+  { id: 'lisbon', name: 'Lisbon', country: 'Portugal', lat: 38.7223, lon: -9.1393, bandOffset: 0, iana: 'Europe/Lisbon', tier: 2 },
   { id: 'reykjavik', name: 'Reykjavík', country: 'Iceland', lat: 64.1466, lon: -21.9426, bandOffset: 0, iana: 'Atlantic/Reykjavik', tier: 2 },
   { id: 'accra', name: 'Accra', country: 'Ghana', lat: 5.6037, lon: -0.187, bandOffset: 0, iana: 'Africa/Accra', tier: 2 },
   { id: 'paris', name: 'Paris', country: 'France', lat: 48.8566, lon: 2.3522, bandOffset: 1, iana: 'Europe/Paris', tier: 1 },
+  { id: 'madrid', name: 'Madrid', country: 'Spain', lat: 40.4168, lon: -3.7038, bandOffset: 1, iana: 'Europe/Madrid', tier: 1 },
   { id: 'lagos', name: 'Lagos', country: 'Nigeria', lat: 6.5244, lon: 3.3792, bandOffset: 1, iana: 'Africa/Lagos', tier: 1 },
   { id: 'cape-town', name: 'Cape Town', country: 'South Africa', lat: -33.9249, lon: 18.4241, bandOffset: 2, iana: 'Africa/Johannesburg', tier: 1 },
   { id: 'johannesburg', name: 'Johannesburg', country: 'South Africa', lat: -26.2041, lon: 28.0473, bandOffset: 2, iana: 'Africa/Johannesburg', tier: 1 },
   { id: 'cairo', name: 'Cairo', country: 'Egypt', lat: 30.0444, lon: 31.2357, bandOffset: 2, iana: 'Africa/Cairo', tier: 1 },
   { id: 'nairobi', name: 'Nairobi', country: 'Kenya', lat: -1.2921, lon: 36.8219, bandOffset: 3, iana: 'Africa/Nairobi', tier: 1 },
-  { id: 'istanbul', name: 'Istanbul', country: 'Türkiye', lat: 41.0082, lon: 28.9784, bandOffset: 3, iana: 'Europe/Istanbul', tier: 2 },
+  { id: 'riyadh', name: 'Riyadh', country: 'Saudi Arabia', lat: 24.7136, lon: 46.6753, bandOffset: 3, iana: 'Asia/Riyadh', tier: 1 },
+  { id: 'tehran', name: 'Tehran', country: 'Iran', lat: 35.6892, lon: 51.389, bandOffset: 3.5, iana: 'Asia/Tehran', tier: 2 },
   { id: 'dubai', name: 'Dubai', country: 'UAE', lat: 25.2048, lon: 55.2708, bandOffset: 4, iana: 'Asia/Dubai', tier: 1 },
   { id: 'baku', name: 'Baku', country: 'Azerbaijan', lat: 40.4093, lon: 49.8671, bandOffset: 4, iana: 'Asia/Baku', tier: 2 },
   { id: 'karachi', name: 'Karachi', country: 'Pakistan', lat: 24.8607, lon: 67.0011, bandOffset: 5, iana: 'Asia/Karachi', tier: 2 },
-  { id: 'mumbai', name: 'Mumbai', country: 'India', lat: 19.076, lon: 72.8777, bandOffset: 5, iana: 'Asia/Kolkata', tier: 1 },
+  { id: 'mumbai', name: 'Mumbai', country: 'India', lat: 19.076, lon: 72.8777, bandOffset: 5.5, iana: 'Asia/Kolkata', tier: 1 },
+  { id: 'kathmandu', name: 'Kathmandu', country: 'Nepal', lat: 27.7172, lon: 85.324, bandOffset: 5.75, iana: 'Asia/Kathmandu', tier: 2 },
   { id: 'dhaka', name: 'Dhaka', country: 'Bangladesh', lat: 23.8103, lon: 90.4125, bandOffset: 6, iana: 'Asia/Dhaka', tier: 1 },
   { id: 'almaty', name: 'Almaty', country: 'Kazakhstan', lat: 43.222, lon: 76.8512, bandOffset: 6, iana: 'Asia/Almaty', tier: 2 },
+  { id: 'yangon', name: 'Yangon', country: 'Myanmar', lat: 16.8661, lon: 96.1951, bandOffset: 6.5, iana: 'Asia/Yangon', tier: 2 },
   { id: 'bangkok', name: 'Bangkok', country: 'Thailand', lat: 13.7563, lon: 100.5018, bandOffset: 7, iana: 'Asia/Bangkok', tier: 1 },
   { id: 'jakarta', name: 'Jakarta', country: 'Indonesia', lat: -6.2088, lon: 106.8456, bandOffset: 7, iana: 'Asia/Jakarta', tier: 2 },
   { id: 'singapore', name: 'Singapore', country: 'Singapore', lat: 1.3521, lon: 103.8198, bandOffset: 8, iana: 'Asia/Singapore', tier: 1 },
   { id: 'shanghai', name: 'Shanghai', country: 'China', lat: 31.2304, lon: 121.4737, bandOffset: 8, iana: 'Asia/Shanghai', tier: 1 },
+  { id: 'urumqi', name: 'Ürümqi', country: 'China', lat: 43.8256, lon: 87.6168, bandOffset: 8, iana: 'Asia/Urumqi', tier: 2 },
   { id: 'perth', name: 'Perth', country: 'Australia', lat: -31.9505, lon: 115.8605, bandOffset: 8, iana: 'Australia/Perth', tier: 2 },
   { id: 'tokyo', name: 'Tokyo', country: 'Japan', lat: 35.6762, lon: 139.6503, bandOffset: 9, iana: 'Asia/Tokyo', tier: 1 },
   { id: 'seoul', name: 'Seoul', country: 'South Korea', lat: 37.5665, lon: 126.978, bandOffset: 9, iana: 'Asia/Seoul', tier: 1 },
+  { id: 'adelaide', name: 'Adelaide', country: 'Australia', lat: -34.9285, lon: 138.6007, bandOffset: 9.5, iana: 'Australia/Adelaide', tier: 2 },
   { id: 'sydney', name: 'Sydney', country: 'Australia', lat: -33.8688, lon: 151.2093, bandOffset: 10, iana: 'Australia/Sydney', tier: 1 },
   { id: 'port-moresby', name: 'Port Moresby', country: 'Papua New Guinea', lat: -9.4438, lon: 147.1803, bandOffset: 10, iana: 'Pacific/Port_Moresby', tier: 2 },
   { id: 'noumea', name: 'Nouméa', country: 'New Caledonia', lat: -22.2758, lon: 166.458, bandOffset: 11, iana: 'Pacific/Noumea', tier: 2 },
   { id: 'auckland', name: 'Auckland', country: 'New Zealand', lat: -36.8485, lon: 174.7633, bandOffset: 12, iana: 'Pacific/Auckland', tier: 1 },
   { id: 'suva', name: 'Suva', country: 'Fiji', lat: -18.1248, lon: 178.4501, bandOffset: 12, iana: 'Pacific/Fiji', tier: 2 },
+  { id: 'apia', name: 'Apia', country: 'Samoa', lat: -13.8507, lon: -171.7514, bandOffset: 13, iana: 'Pacific/Apia', tier: 2 },
+  { id: 'kiritimati', name: 'Kiritimati', country: 'Kiribati', lat: 1.8721, lon: -157.4278, bandOffset: 14, iana: 'Pacific/Kiritimati', tier: 2 },
 ];
 
 export interface BandSolarTime {
@@ -261,10 +388,11 @@ export interface BandSolarTime {
 }
 
 /**
- * Formats mean solar time for a geometric UTC offset band [-12, +12].
+ * Formats standard clock time for a UTC offset (supports integer and half/quarter-hour offsets).
  */
 export function formatBandSolarTime(date: Date, utcOffset: number): BandSolarTime {
-  const shifted = new Date(date.getTime() + utcOffset * 3600 * 1000);
+  const offsetMs = Math.round(utcOffset * 60) * 60 * 1000;
+  const shifted = new Date(date.getTime() + offsetMs);
   const hh = shifted.getUTCHours();
   const mm = shifted.getUTCMinutes();
   const ss = shifted.getUTCSeconds();
@@ -338,9 +466,9 @@ export function formatCityTime(date: Date, iana: string): CityClockInfo {
 }
 
 /**
- * Returns the browser user's local nominal UTC offset clamped to [-12, +12].
+ * Returns the browser user's exact local UTC offset (supports fractional offsets like +5.5).
  */
 export function getUserLocalOffset(date: Date): number {
-  const raw = Math.round(-date.getTimezoneOffset() / 60);
-  return Math.max(-12, Math.min(12, raw));
+  const raw = -date.getTimezoneOffset() / 60;
+  return Math.max(-12, Math.min(14, raw));
 }

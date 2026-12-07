@@ -7,40 +7,53 @@ import {
   Clock,
   Compass,
   Globe2,
+  Grid,
   MapPin,
   Pin,
   PinOff,
   RotateCcw,
   RotateCw,
+  Search,
   Sun,
   Tag,
+  X,
 } from 'lucide-react';
 import {
+  FEATURED_FRACTIONAL_BANDS,
+  findTimezoneBand,
   formatBandSolarTime,
   formatCityTime,
-  formatLongitudeSpan,
+  formatOffsetFull,
   formatOffsetLabel,
+  formatOffsetShort,
   getSolarDirection,
   getUserLocalOffset,
   latLonToVector3,
-  lonToUtcOffset,
+  PRIMARY_TIMEZONE_BANDS,
   SolarPhase,
-  TIMEZONE_BANDS,
   vector3ToLatLon,
   WORLD_CITIES,
   WorldCity,
 } from '@/utils/timezoneData';
+import { findTimezoneAtLatLon, getZoneFocusCoord } from '@/utils/timezonePolygons';
+import { CountryRecord, searchCountries } from '@/utils/countrySearch';
 import {
   buildAtmosphereMesh,
   buildCoastlineSegments,
   buildEarthDayNightMaterial,
   buildEarthTextures,
+  buildInternationalTimezoneLines,
+  buildSolarReferenceMeridians,
   buildStarfield,
-  buildTimezoneMeridians,
   buildUtcLabelSprites,
-  createTimezoneWedge,
-  updateMeridianHighlights,
-  updateTimezoneWedgeGeometry,
+  CountryHighlightLayer,
+  createCountryHighlightLayer,
+  createSelectedZoneBorder,
+  createTimezoneOverlayLayer,
+  TimezoneOverlayLayer,
+  updateCountryHighlight,
+  updateSelectedZoneBorder,
+  updateTimezoneOverlayTexture,
   updateUtcLabelSprites,
 } from '@/utils/globeGeometry';
 
@@ -68,10 +81,15 @@ function formatLatLon(lat: number, lon: number): string {
 }
 
 function formatDeltaFromLocal(targetOffset: number, localOffset: number): string {
-  const diff = targetOffset - localOffset;
-  if (diff === 0) return 'Your Local Meridian';
-  const sign = diff > 0 ? '+' : '';
-  return `${sign}${diff}h vs local`;
+  const diffMinutes = Math.round((targetOffset - localOffset) * 60);
+  if (diffMinutes === 0) return 'Your Local Standard Timezone';
+  const sign = diffMinutes > 0 ? '+' : '-';
+  const absMins = Math.abs(diffMinutes);
+  const h = Math.floor(absMins / 60);
+  const m = absMins % 60;
+  if (m === 0) return `${sign}${h}h vs local`;
+  if (h === 0) return `${sign}${m}m vs local`;
+  return `${sign}${h}h ${m}m vs local`;
 }
 
 function getPhaseStyles(phase: SolarPhase): string {
@@ -106,6 +124,10 @@ export default function TimezoneGlobe() {
 
   const [selectedOffset, setSelectedOffset] = useState(0);
   const [selectedCity, setSelectedCity] = useState<WorldCity | null>(null);
+  const [selectedCountry, setSelectedCountry] = useState<CountryRecord | null>(null);
+  const [countryQuery, setCountryQuery] = useState('');
+  const [isSearchOpen, setIsSearchOpen] = useState(false);
+  const [activeSearchIndex, setActiveSearchIndex] = useState(0);
   const [hoverTelemetry, setHoverTelemetry] = useState<HoverTelemetry | null>(null);
   const [pinnedOffsets, setPinnedOffsets] = useState<number[]>([-5, 0, 2, 9]);
 
@@ -113,17 +135,21 @@ export default function TimezoneGlobe() {
   const [dayNightEnabled, setDayNightEnabled] = useState(true);
   const [showLabels, setShowLabels] = useState(true);
   const [showCities, setShowCities] = useState(true);
+  const [showSolarGrid, setShowSolarGrid] = useState(false);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const searchBoxRef = useRef<HTMLDivElement | null>(null);
 
   // Refs synced into the single WebGL loop so Three.js never tears down on UI state changes
   const selectedOffsetRef = useRef<number>(selectedOffset);
+  const selectedCountryRef = useRef<CountryRecord | null>(null);
   const hoveredOffsetRef = useRef<number | null>(null);
   const selectedCityIdRef = useRef<string | null>(null);
   const hoveredCityIdRef = useRef<string | null>(null);
   const dayNightEnabledRef = useRef<boolean>(dayNightEnabled);
   const showLabelsRef = useRef<boolean>(showLabels);
   const showCitiesRef = useRef<boolean>(showCities);
+  const showSolarGridRef = useRef<boolean>(showSolarGrid);
   const isAutoRotatingRef = useRef<boolean>(isAutoRotating);
   const sunDirRef = useRef<THREE.Vector3>(new THREE.Vector3(1, 0, 0));
   const reducedMotionRef = useRef<boolean>(false);
@@ -133,9 +159,10 @@ export default function TimezoneGlobe() {
     targetDistance: number | null;
   } | null>(null);
 
-  const activeWedgeRef = useRef<THREE.Mesh | null>(null);
-  const hoverWedgeRef = useRef<THREE.Mesh | null>(null);
-  const meridianLinesRef = useRef<Map<number, THREE.Line> | null>(null);
+  const overlayLayerRef = useRef<TimezoneOverlayLayer | null>(null);
+  const selectedBorderRef = useRef<THREE.LineSegments | null>(null);
+  const countryHighlightRef = useRef<CountryHighlightLayer | null>(null);
+  const solarGridGroupRef = useRef<THREE.Group | null>(null);
   const earthMatRef = useRef<THREE.ShaderMaterial | null>(null);
   const labelsGroupRef = useRef<THREE.Group | null>(null);
   const citiesGroupRef = useRef<THREE.Group | null>(null);
@@ -177,10 +204,8 @@ export default function TimezoneGlobe() {
         setIsAutoRotating(false);
       }
 
-      const localBand = TIMEZONE_BANDS.find((b) => b.offset === localOff);
-      if (localBand) {
-        flyToLatLon({ lat: 18, lon: localBand.centerLon, distance: INITIAL_CAMERA_DISTANCE });
-      }
+      const focus = getZoneFocusCoord(localOff);
+      flyToLatLon({ lat: focus.lat, lon: focus.lon, distance: INITIAL_CAMERA_DISTANCE });
     }, 0);
 
     const interval = window.setInterval(() => {
@@ -205,18 +230,18 @@ export default function TimezoneGlobe() {
 
   const solarState = useMemo(() => getSolarDirection(effectiveDate), [effectiveDate]);
 
-  // Sync dynamic state into Three.js refs & lightweight uniform/geometry updates
+  // Sync dynamic state into Three.js refs & lightweight uniform/overlay updates
   useEffect(() => {
     selectedOffsetRef.current = selectedOffset;
-    if (activeWedgeRef.current) {
-      updateTimezoneWedgeGeometry(activeWedgeRef.current, selectedOffset, GLOBE_RADIUS + 0.9);
-    }
-    if (meridianLinesRef.current) {
-      updateMeridianHighlights(
-        meridianLinesRef.current,
+    if (overlayLayerRef.current) {
+      updateTimezoneOverlayTexture(
+        overlayLayerRef.current,
         selectedOffset,
         hoveredOffsetRef.current
       );
+    }
+    if (selectedBorderRef.current) {
+      updateSelectedZoneBorder(selectedBorderRef.current, selectedOffset, GLOBE_RADIUS + 0.85);
     }
   }, [selectedOffset]);
 
@@ -225,17 +250,9 @@ export default function TimezoneGlobe() {
     hoveredOffsetRef.current = nextHovered;
     hoveredCityIdRef.current = hoverTelemetry?.city?.id ?? null;
 
-    if (hoverWedgeRef.current) {
-      if (nextHovered !== null && nextHovered !== selectedOffsetRef.current) {
-        updateTimezoneWedgeGeometry(hoverWedgeRef.current, nextHovered, GLOBE_RADIUS + 0.85);
-        hoverWedgeRef.current.visible = true;
-      } else {
-        hoverWedgeRef.current.visible = false;
-      }
-    }
-    if (meridianLinesRef.current) {
-      updateMeridianHighlights(
-        meridianLinesRef.current,
+    if (overlayLayerRef.current) {
+      updateTimezoneOverlayTexture(
+        overlayLayerRef.current,
         selectedOffsetRef.current,
         nextHovered
       );
@@ -245,6 +262,23 @@ export default function TimezoneGlobe() {
   useEffect(() => {
     selectedCityIdRef.current = selectedCity?.id ?? null;
   }, [selectedCity]);
+
+  useEffect(() => {
+    selectedCountryRef.current = selectedCountry;
+    if (countryHighlightRef.current) {
+      updateCountryHighlight(countryHighlightRef.current, selectedCountry, GLOBE_RADIUS + 0.98);
+    }
+  }, [selectedCountry]);
+
+  useEffect(() => {
+    const onOutsidePointerDown = (e: PointerEvent) => {
+      if (searchBoxRef.current && !searchBoxRef.current.contains(e.target as Node)) {
+        setIsSearchOpen(false);
+      }
+    };
+    document.addEventListener('pointerdown', onOutsidePointerDown);
+    return () => document.removeEventListener('pointerdown', onOutsidePointerDown);
+  }, []);
 
   useEffect(() => {
     sunDirRef.current.copy(solarState.sunDir);
@@ -273,6 +307,13 @@ export default function TimezoneGlobe() {
       citiesGroupRef.current.visible = showCities;
     }
   }, [showCities]);
+
+  useEffect(() => {
+    showSolarGridRef.current = showSolarGrid;
+    if (solarGridGroupRef.current) {
+      solarGridGroupRef.current.visible = showSolarGrid;
+    }
+  }, [showSolarGrid]);
 
   useEffect(() => {
     isAutoRotatingRef.current = isAutoRotating;
@@ -345,46 +386,44 @@ export default function TimezoneGlobe() {
     const earthMesh = new THREE.Mesh(earthGeo, earthMat);
     scene.add(earthMesh);
 
-    // 3. Vector Coastlines & 24 Vertical Timezone Meridians
+    // 3. Vector Coastlines & Real Distorted International Timezone Borders
     const coastlines = buildCoastlineSegments(GLOBE_RADIUS + 0.35);
     scene.add(coastlines);
 
-    const meridians = buildTimezoneMeridians(GLOBE_RADIUS + 0.7);
-    meridianLinesRef.current = meridians.meridianLines;
-    updateMeridianHighlights(
-      meridians.meridianLines,
+    const overlayLayer = createTimezoneOverlayLayer(GLOBE_RADIUS + 0.48);
+    updateTimezoneOverlayTexture(
+      overlayLayer,
       selectedOffsetRef.current,
       hoveredOffsetRef.current
     );
-    scene.add(meridians.group);
+    overlayLayerRef.current = overlayLayer;
+    scene.add(overlayLayer.mesh);
 
-    // 4. Spherical Vertical Timezone Slices (Active & Hover)
-    const activeWedge = createTimezoneWedge(
-      selectedOffsetRef.current,
-      GLOBE_RADIUS + 0.9,
-      0x3b82f6,
-      0.22
-    );
-    activeWedgeRef.current = activeWedge;
-    scene.add(activeWedge);
+    const solarGridGroup = buildSolarReferenceMeridians(GLOBE_RADIUS + 0.52);
+    solarGridGroup.visible = showSolarGridRef.current;
+    solarGridGroupRef.current = solarGridGroup;
+    scene.add(solarGridGroup);
 
-    const hoverWedge = createTimezoneWedge(
-      selectedOffsetRef.current,
-      GLOBE_RADIUS + 0.85,
-      0x38bdf8,
-      0.14
-    );
-    hoverWedge.visible = false;
-    hoverWedgeRef.current = hoverWedge;
-    scene.add(hoverWedge);
+    const internationalBorders = buildInternationalTimezoneLines(GLOBE_RADIUS + 0.65);
+    scene.add(internationalBorders);
 
-    // 5. Equatorial UTC Labels
+    const selectedBorder = createSelectedZoneBorder();
+    updateSelectedZoneBorder(selectedBorder, selectedOffsetRef.current, GLOBE_RADIUS + 0.85);
+    selectedBorderRef.current = selectedBorder;
+    scene.add(selectedBorder);
+
+    const countryHighlight = createCountryHighlightLayer();
+    updateCountryHighlight(countryHighlight, selectedCountryRef.current, GLOBE_RADIUS + 0.98);
+    countryHighlightRef.current = countryHighlight;
+    scene.add(countryHighlight.group);
+
+    // 4. Equatorial UTC Labels
     const utcLabels = buildUtcLabelSprites(GLOBE_RADIUS + 7.5);
     utcLabels.group.visible = showLabelsRef.current;
     labelsGroupRef.current = utcLabels.group;
     scene.add(utcLabels.group);
 
-    // 6. City Pins + Selection Ring + Invisible Raycast Hitboxes
+    // 5. City Pins + Selection Ring + Invisible Raycast Hitboxes
     const citiesGroup = new THREE.Group();
     citiesGroup.visible = showCitiesRef.current;
     citiesGroupRef.current = citiesGroup;
@@ -437,7 +476,7 @@ export default function TimezoneGlobe() {
     selectedCityRing.visible = false;
     citiesGroup.add(selectedCityRing);
 
-    // 7. Raycasting (Hover & Click vs Drag Disambiguation)
+    // 6. Raycasting (Hover & Click vs Drag Disambiguation)
     const raycaster = new THREE.Raycaster();
     const pointerNdc = new THREE.Vector2();
     const hitboxMeshes = cityPins.map((p) => p.hitboxMesh);
@@ -476,7 +515,7 @@ export default function TimezoneGlobe() {
       if (globeHits.length > 0) {
         const { lat, lon } = vector3ToLatLon(globeHits[0].point);
         return {
-          offset: lonToUtcOffset(lon),
+          offset: findTimezoneAtLatLon(lat, lon),
           city: null,
           lat,
           lon,
@@ -541,7 +580,7 @@ export default function TimezoneGlobe() {
     renderer.domElement.addEventListener('pointerleave', onPointerLeave);
     renderer.domElement.addEventListener('pointerup', onPointerUp);
 
-    // 8. Responsive ResizeObserver
+    // 7. Responsive ResizeObserver
     const resizeObserver = new ResizeObserver(() => {
       const w = container.clientWidth;
       const h = container.clientHeight;
@@ -552,7 +591,7 @@ export default function TimezoneGlobe() {
     });
     resizeObserver.observe(container);
 
-    // 9. Animation Loop
+    // 8. Animation Loop
     let animId = 0;
     const cameraDirScratch = new THREE.Vector3();
     const currentCamDirScratch = new THREE.Vector3();
@@ -561,7 +600,7 @@ export default function TimezoneGlobe() {
     const animate = () => {
       animId = requestAnimationFrame(animate);
 
-      // Smooth spherical camera fly-to when user picks a band or city from UI
+      // Smooth spherical camera fly-to when user picks a zone or city from UI
       const fly = cameraFlyTargetRef.current;
       if (fly) {
         const currentDist = camera.position.length();
@@ -574,7 +613,6 @@ export default function TimezoneGlobe() {
           camera.position.copy(fly.targetDir).multiplyScalar(targetDist);
           cameraFlyTargetRef.current = null;
         } else {
-          // Spherical linear-like blend via normalized lerp + smooth distance easing
           nextDirScratch.copy(currentCamDirScratch).lerp(fly.targetDir, 0.085).normalize();
           const nextDist = THREE.MathUtils.lerp(currentDist, targetDist, 0.085);
           camera.position.copy(nextDirScratch).multiplyScalar(nextDist);
@@ -602,7 +640,8 @@ export default function TimezoneGlobe() {
       for (const pin of cityPins) {
         const isSelectedCity = pin.city.id === selectedCityIdRef.current;
         const isHoveredCity = pin.city.id === hoveredCityIdRef.current;
-        const inSelectedBand = pin.city.bandOffset === selectedOffsetRef.current;
+        const inSelectedZone =
+          Math.abs(pin.city.bandOffset - selectedOffsetRef.current) < 0.001;
 
         if (isSelectedCity) {
           activeRingPin = pin;
@@ -615,7 +654,7 @@ export default function TimezoneGlobe() {
           const ndotl = pin.normalDir.dot(activeSun);
           const isDay = !useSolar || ndotl > -0.05;
           pin.dotMat.color.setHex(isDay ? 0xfbbf24 : 0x38bdf8);
-          pin.dotMesh.scale.setScalar(inSelectedBand ? 1.2 : 0.92);
+          pin.dotMesh.scale.setScalar(inSelectedZone ? 1.2 : 0.92);
         }
       }
 
@@ -642,7 +681,19 @@ export default function TimezoneGlobe() {
       renderer.domElement.removeEventListener('pointerleave', onPointerLeave);
       renderer.domElement.removeEventListener('pointerup', onPointerUp);
 
-      // Dispose geometries, materials, textures
+      const disposeGroupLines = (grp: THREE.Group) => {
+        grp.traverse((obj) => {
+          if (obj instanceof THREE.Line || obj instanceof THREE.LineSegments) {
+            obj.geometry.dispose();
+            if (Array.isArray(obj.material)) {
+              obj.material.forEach((m) => m.dispose());
+            } else {
+              obj.material.dispose();
+            }
+          }
+        });
+      };
+
       starfield.geometry.dispose();
       (starfield.material as THREE.Material).dispose();
       atmosphere.geometry.dispose();
@@ -654,21 +705,20 @@ export default function TimezoneGlobe() {
       coastlines.geometry.dispose();
       (coastlines.material as THREE.Material).dispose();
 
-      meridians.group.traverse((obj) => {
-        if (obj instanceof THREE.Line) {
-          obj.geometry.dispose();
-          if (Array.isArray(obj.material)) {
-            obj.material.forEach((m) => m.dispose());
-          } else {
-            obj.material.dispose();
-          }
-        }
-      });
+      overlayLayer.mesh.geometry.dispose();
+      (overlayLayer.mesh.material as THREE.Material).dispose();
+      overlayLayer.texture.dispose();
 
-      activeWedge.geometry.dispose();
-      (activeWedge.material as THREE.Material).dispose();
-      hoverWedge.geometry.dispose();
-      (hoverWedge.material as THREE.Material).dispose();
+      disposeGroupLines(solarGridGroup);
+      disposeGroupLines(internationalBorders);
+
+      selectedBorder.geometry.dispose();
+      (selectedBorder.material as THREE.Material).dispose();
+
+      countryHighlight.borderLines.geometry.dispose();
+      (countryHighlight.borderLines.material as THREE.Material).dispose();
+      countryHighlight.beaconRing.geometry.dispose();
+      (countryHighlight.beaconRing.material as THREE.Material).dispose();
 
       for (const entry of utcLabels.entries) {
         entry.texture.dispose();
@@ -690,9 +740,10 @@ export default function TimezoneGlobe() {
         container.removeChild(renderer.domElement);
       }
 
-      activeWedgeRef.current = null;
-      hoverWedgeRef.current = null;
-      meridianLinesRef.current = null;
+      overlayLayerRef.current = null;
+      selectedBorderRef.current = null;
+      countryHighlightRef.current = null;
+      solarGridGroupRef.current = null;
       earthMatRef.current = null;
       labelsGroupRef.current = null;
       citiesGroupRef.current = null;
@@ -702,12 +753,12 @@ export default function TimezoneGlobe() {
   }, []);
 
   const selectedBand = useMemo(
-    () => TIMEZONE_BANDS.find((b) => b.offset === selectedOffset) ?? TIMEZONE_BANDS[12],
+    () => findTimezoneBand(selectedOffset),
     [selectedOffset]
   );
 
   const citiesInSelectedBand = useMemo(
-    () => WORLD_CITIES.filter((c) => c.bandOffset === selectedOffset),
+    () => WORLD_CITIES.filter((c) => Math.abs(c.bandOffset - selectedOffset) < 0.001),
     [selectedOffset]
   );
 
@@ -731,12 +782,12 @@ export default function TimezoneGlobe() {
     return formatBandSolarTime(effectiveDate, hoverTelemetry.offset);
   }, [effectiveDate, hoverTelemetry]);
 
-  const isSelectedPinned = pinnedOffsets.includes(selectedOffset);
+  const isSelectedPinned = pinnedOffsets.some((o) => Math.abs(o - selectedOffset) < 0.001);
 
   const handleTogglePin = (offset: number) => {
     setPinnedOffsets((prev) => {
-      if (prev.includes(offset)) {
-        return prev.filter((item) => item !== offset);
+      if (prev.some((item) => Math.abs(item - offset) < 0.001)) {
+        return prev.filter((item) => Math.abs(item - offset) >= 0.001);
       }
       const next = [...prev, offset];
       if (next.length > 4) {
@@ -747,12 +798,10 @@ export default function TimezoneGlobe() {
   };
 
   const handleSelectBand = (offset: number) => {
-    const band = TIMEZONE_BANDS.find((b) => b.offset === offset);
+    const focus = getZoneFocusCoord(offset);
     setSelectedOffset(offset);
     setSelectedCity(null);
-    if (band) {
-      flyToLatLon({ lat: 18, lon: band.centerLon });
-    }
+    flyToLatLon({ lat: focus.lat, lon: focus.lon });
   };
 
   const handleSelectCity = (city: WorldCity) => {
@@ -761,13 +810,64 @@ export default function TimezoneGlobe() {
     flyToLatLon({ lat: city.lat, lon: city.lon });
   };
 
+  const searchMatches = useMemo(
+    () => searchCountries(countryQuery, 8),
+    [countryQuery]
+  );
+
+  const handleSelectCountry = (country: CountryRecord) => {
+    setSelectedCountry(country);
+    setCountryQuery(country.name);
+    setIsSearchOpen(false);
+    setActiveSearchIndex(0);
+    setSelectedOffset(country.primaryOffset);
+    setSelectedCity(null);
+    setIsAutoRotating(false);
+    flyToLatLon({ lat: country.focusLat, lon: country.focusLon });
+  };
+
+  const handleClearCountry = () => {
+    setSelectedCountry(null);
+    setCountryQuery('');
+    setIsSearchOpen(false);
+    setActiveSearchIndex(0);
+  };
+
+  const handleCountryKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setIsSearchOpen(true);
+      setActiveSearchIndex((prev) =>
+        searchMatches.length === 0 ? 0 : (prev + 1) % searchMatches.length
+      );
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setIsSearchOpen(true);
+      setActiveSearchIndex((prev) =>
+        searchMatches.length === 0
+          ? 0
+          : (prev - 1 + searchMatches.length) % searchMatches.length
+      );
+    } else if (e.key === 'Enter') {
+      if (isSearchOpen && searchMatches[activeSearchIndex]) {
+        e.preventDefault();
+        handleSelectCountry(searchMatches[activeSearchIndex]);
+      }
+    } else if (e.key === 'Escape') {
+      setIsSearchOpen(false);
+    }
+  };
+
   const handleResetView = () => {
     setSelectedOffset(userLocalOffset);
     setSelectedCity(null);
-    const band = TIMEZONE_BANDS.find((b) => b.offset === userLocalOffset);
+    setSelectedCountry(null);
+    setCountryQuery('');
+    setIsSearchOpen(false);
+    const focus = getZoneFocusCoord(userLocalOffset);
     flyToLatLon({
-      lat: 18,
-      lon: band ? band.centerLon : 0,
+      lat: focus.lat,
+      lon: focus.lon,
       distance: INITIAL_CAMERA_DISTANCE,
     });
   };
@@ -799,17 +899,17 @@ export default function TimezoneGlobe() {
             3D INTERACTIVE GLOBE
           </span>
           <span className="px-2.5 py-1 rounded-full text-xs font-mono font-medium bg-emerald-500/10 text-emerald-300 border border-emerald-500/25">
-            24 VERTICAL UTC MERIDIANS
+            INTERNATIONAL STANDARD TIMEZONES
           </span>
           <span className="px-2.5 py-1 rounded-full text-xs font-mono font-medium bg-amber-500/10 text-amber-300 border border-amber-500/25">
             REAL-TIME SOLAR TERMINATOR
           </span>
         </div>
         <h1 className="text-2xl sm:text-4xl font-semibold tracking-tight text-white mb-3">
-          World Timezones 3D Meridian Globe
+          World Timezones 3D Globe
         </h1>
         <p className="text-zinc-400 text-sm sm:text-base leading-relaxed max-w-3xl">
-          Explore the Earth&apos;s 24 vertical 15° longitude timezone bands in true 3D WebGL. Rotate the globe, hover or click any vertical slice or city marker, and scrub 24 hours of UTC time to watch the solar terminator and world clocks update in real time.
+          Explore the official international standard timezone boundaries sculpted around national borders—including UTC+2 across Southern Africa, UTC+1 across Western Europe, UTC+5:30 in India, UTC+8 across all of China, and the zigzagging Pacific Date Line.
         </p>
       </div>
 
@@ -867,6 +967,19 @@ export default function TimezoneGlobe() {
               >
                 <Sun className="w-3.5 h-3.5" />
                 <span>Day/Night</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowSolarGrid((v) => !v)}
+                className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-mono border transition-colors ${
+                  showSolarGrid
+                    ? 'bg-slate-500/25 text-slate-200 border-slate-400/45'
+                    : 'bg-zinc-900 text-zinc-400 hover:text-white border-zinc-800'
+                }`}
+              >
+                <Grid className="w-3.5 h-3.5" />
+                <span>Solar Grid</span>
               </button>
 
               <button
@@ -943,16 +1056,16 @@ export default function TimezoneGlobe() {
             {/* Top-Right Meridian Color Legend Pill */}
             <div className="hidden sm:flex absolute top-3.5 right-3.5 bg-zinc-950/85 border border-zinc-800 px-3 py-1.5 rounded-xl text-[10px] font-mono text-zinc-300 pointer-events-none z-10 items-center gap-3 backdrop-blur-md">
               <span className="flex items-center gap-1.5">
+                <span className="w-2 h-2 rounded-full bg-sky-400" />
+                International Borders
+              </span>
+              <span className="flex items-center gap-1.5">
                 <span className="w-2 h-2 rounded-full bg-emerald-400" />
-                Prime Meridian (0°)
+                Country / Prime (0°)
               </span>
               <span className="flex items-center gap-1.5">
                 <span className="w-2 h-2 rounded-full bg-amber-400" />
-                Date Line (180°)
-              </span>
-              <span className="flex items-center gap-1.5">
-                <span className="w-2 h-2 rounded-full bg-sky-400" />
-                15° Vertical Meridians
+                Date Line
               </span>
             </div>
 
@@ -1005,14 +1118,192 @@ export default function TimezoneGlobe() {
           </div>
         </div>
 
-        {/* Right: Timezone Inspector & World Clock Comparator */}
+        {/* Right: Country Search + Timezone Inspector & World Clock Comparator */}
         <div className="lg:col-span-4 flex flex-col gap-5">
-          {/* Locked Timezone Band Card */}
+          {/* Country Search Combobox Card */}
+          <div
+            ref={searchBoxRef}
+            className="relative z-20 bg-zinc-950/85 border border-zinc-800 rounded-3xl p-5 backdrop-blur-xl"
+          >
+            <div className="flex items-center justify-between mb-2.5">
+              <label
+                htmlFor="country-timezone-search"
+                className="text-[11px] font-mono text-zinc-400 uppercase tracking-wider flex items-center gap-1.5"
+              >
+                <Search className="w-3.5 h-3.5 text-emerald-400" />
+                <span>Search Country</span>
+              </label>
+              <span className="text-[10px] font-mono text-zinc-500">
+                190+ countries &amp; territories
+              </span>
+            </div>
+
+            <div className="relative">
+              <Search className="w-4 h-4 text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                id="country-timezone-search"
+                type="text"
+                role="combobox"
+                aria-expanded={isSearchOpen}
+                aria-controls="country-search-listbox"
+                aria-autocomplete="list"
+                value={countryQuery}
+                onFocus={() => setIsSearchOpen(true)}
+                onChange={(e) => {
+                  setCountryQuery(e.target.value);
+                  setIsSearchOpen(true);
+                  setActiveSearchIndex(0);
+                }}
+                onKeyDown={handleCountryKeyDown}
+                placeholder="Search any country (e.g. South Africa, Japan, USA)..."
+                className="w-full pl-10 pr-9 py-2.5 rounded-2xl bg-black/70 border border-zinc-800 focus:border-emerald-500/60 focus:outline-none text-sm text-white placeholder:text-zinc-500 transition-colors"
+              />
+              {(countryQuery || selectedCountry) && (
+                <button
+                  type="button"
+                  onClick={handleClearCountry}
+                  aria-label="Clear country search"
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded-lg text-zinc-500 hover:text-white hover:bg-zinc-800 transition-colors"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
+
+              {/* Autocomplete Dropdown */}
+              {isSearchOpen && (
+                <div
+                  id="country-search-listbox"
+                  role="listbox"
+                  className="absolute left-0 right-0 mt-2 max-h-72 overflow-y-auto rounded-2xl bg-zinc-950/95 border border-zinc-800 shadow-2xl backdrop-blur-xl p-1.5 z-30"
+                >
+                  {searchMatches.length > 0 ? (
+                    searchMatches.map((country, idx) => {
+                      const primaryClock = mounted
+                        ? formatBandSolarTime(effectiveDate, country.primaryOffset)
+                        : null;
+                      const isHighlighted = idx === activeSearchIndex;
+                      const zoneSummary =
+                        country.offsets.length === 1
+                          ? formatOffsetLabel(country.primaryOffset)
+                          : `${formatOffsetLabel(country.offsets[0])} → ${formatOffsetLabel(
+                              country.offsets[country.offsets.length - 1]
+                            )} · ${country.offsets.length} zones`;
+
+                      return (
+                        <button
+                          key={country.id}
+                          type="button"
+                          role="option"
+                          aria-selected={isHighlighted}
+                          onMouseEnter={() => setActiveSearchIndex(idx)}
+                          onClick={() => handleSelectCountry(country)}
+                          className={`w-full text-left px-3 py-2.5 rounded-xl flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+                            isHighlighted
+                              ? 'bg-emerald-500/15 text-white'
+                              : 'text-zinc-200 hover:bg-zinc-900'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <div className="text-sm font-medium truncate">{country.name}</div>
+                            <div className="text-[11px] font-mono text-zinc-400 truncate">
+                              {zoneSummary}
+                            </div>
+                          </div>
+                          <div className="text-right shrink-0 font-mono">
+                            <div className="text-xs font-bold text-emerald-300">
+                              {formatOffsetLabel(country.primaryOffset)}
+                            </div>
+                            <div className="text-[11px] text-zinc-400 tabular-nums">
+                              {primaryClock ? primaryClock.time24 : '--:--'}
+                            </div>
+                          </div>
+                        </button>
+                      );
+                    })
+                  ) : (
+                    <div className="px-3 py-4 text-xs text-zinc-500 text-center font-mono">
+                      No matching country found
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Selected Country Result Banner */}
+            {selectedCountry && (
+              <div className="mt-3 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 p-3.5">
+                <div className="flex items-start justify-between gap-2 mb-1.5">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="w-2 h-2 rounded-full bg-emerald-400 shrink-0 shadow-[0_0_8px_rgba(52,211,153,0.9)]" />
+                    <span className="text-sm font-semibold text-white truncate">
+                      {selectedCountry.name}
+                    </span>
+                    <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 shrink-0">
+                      Highlighted
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleClearCountry}
+                    className="text-[11px] font-mono text-zinc-400 hover:text-white transition-colors shrink-0"
+                  >
+                    Clear
+                  </button>
+                </div>
+
+                {selectedCountry.offsets.length === 1 ? (
+                  <p className="text-xs text-zinc-300">
+                    <span className="font-semibold text-white">{selectedCountry.name}</span> is in{' '}
+                    <span className="font-mono font-bold text-emerald-300">
+                      {formatOffsetLabel(selectedCountry.primaryOffset)}
+                    </span>{' '}
+                    <span className="font-mono text-zinc-400">
+                      ({formatOffsetFull(selectedCountry.primaryOffset)})
+                    </span>
+                  </p>
+                ) : (
+                  <div>
+                    <p className="text-xs text-zinc-300 mb-2">
+                      <span className="font-semibold text-white">{selectedCountry.name}</span> spans{' '}
+                      <span className="font-mono font-semibold text-emerald-300">
+                        {selectedCountry.offsets.length} standard timezones
+                      </span>
+                      :
+                    </p>
+                    <div className="flex flex-wrap gap-1.5">
+                      {selectedCountry.offsets.map((off) => {
+                        const isZoneActive = Math.abs(off - selectedOffset) < 0.001;
+                        return (
+                          <button
+                            key={off}
+                            type="button"
+                            onClick={() => {
+                              setSelectedOffset(off);
+                              setSelectedCity(null);
+                            }}
+                            className={`px-2 py-1 rounded-lg text-[11px] font-mono border transition-colors cursor-pointer ${
+                              isZoneActive
+                                ? 'bg-blue-600/30 border-blue-400 text-white font-bold'
+                                : 'bg-zinc-900/80 hover:bg-zinc-800 border-zinc-700 text-zinc-300'
+                            }`}
+                          >
+                            {formatOffsetLabel(off)}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Locked Standard Timezone Card */}
           <div className="bg-zinc-950/80 border border-zinc-800 rounded-3xl p-5 sm:p-6 backdrop-blur-xl">
             <div className="flex items-start justify-between gap-3 mb-4">
               <div>
                 <span className="text-[11px] font-mono text-zinc-500 uppercase tracking-wider">
-                  Locked Vertical Meridian
+                  Locked Standard Timezone
                 </span>
                 <div className="flex items-center gap-2.5 mt-1">
                   <h2 className="text-2xl font-bold tracking-tight text-white">
@@ -1071,30 +1362,26 @@ export default function TimezoneGlobe() {
 
             <div className="grid grid-cols-2 gap-2.5 text-xs font-mono">
               <div className="rounded-xl bg-zinc-900/50 border border-zinc-800/70 p-3">
-                <span className="text-zinc-500 block text-[10px] mb-1">LONGITUDE SPAN</span>
+                <span className="text-zinc-500 block text-[10px] mb-1">BOUNDARY MODEL</span>
                 <span className="text-zinc-100 font-semibold">
-                  {formatLongitudeSpan(selectedBand.minLon, selectedBand.maxLon)}
+                  Natural Earth 10m
                 </span>
               </div>
               <div className="rounded-xl bg-zinc-900/50 border border-zinc-800/70 p-3">
-                <span className="text-zinc-500 block text-[10px] mb-1">CENTRAL MERIDIAN</span>
+                <span className="text-zinc-500 block text-[10px] mb-1">FOCUS COORDINATE</span>
                 <span className="text-zinc-100 font-semibold">
-                  {selectedBand.centerLon === 0
-                    ? '0° Prime'
-                    : `${Math.abs(selectedBand.centerLon).toFixed(2).replace(/\.00$/, '')}°${
-                        selectedBand.centerLon > 0 ? 'E' : 'W'
-                      }`}
+                  {formatLatLon(selectedBand.focusLat, selectedBand.focusLon)}
                 </span>
               </div>
             </div>
           </div>
 
-          {/* Cities & Political Offsets in This Meridian */}
+          {/* Cities in This Standard Timezone */}
           <div className="bg-zinc-950/80 border border-zinc-800 rounded-3xl p-5 sm:p-6 backdrop-blur-xl">
             <div className="flex items-center justify-between mb-3">
               <h3 className="text-sm font-semibold text-white flex items-center gap-2">
                 <Globe2 className="w-4 h-4 text-sky-400" />
-                <span>Cities in This Meridian</span>
+                <span>Cities in This Timezone</span>
               </h3>
               <span className="text-[11px] font-mono text-zinc-500">
                 {citiesInSelectedBand.length} tracked
@@ -1142,14 +1429,14 @@ export default function TimezoneGlobe() {
               </div>
             ) : (
               <div className="rounded-2xl bg-zinc-900/40 border border-zinc-800/60 p-4 text-xs text-zinc-400">
-                Oceanic meridian slice spanning the open Pacific/Atlantic with no major tracked metropolis inside these 15°.
+                Oceanic or regional standard zone with no major tracked metropolis in this list.
               </div>
             )}
 
             {selectedBand.fractionalZones && selectedBand.fractionalZones.length > 0 && (
               <div className="mt-3 rounded-2xl bg-amber-500/10 border border-amber-500/25 p-3 text-xs">
                 <span className="font-mono text-[10px] uppercase tracking-wider text-amber-300 block mb-1">
-                  Political Half / Quarter-Hour Offsets
+                  Nearby Fractional Standard Zones
                 </span>
                 <div className="flex flex-col gap-1 text-zinc-300">
                   {selectedBand.fractionalZones.map((note) => (
@@ -1175,11 +1462,11 @@ export default function TimezoneGlobe() {
             {pinnedOffsets.length > 0 ? (
               <div className="flex flex-col gap-2">
                 {pinnedOffsets.map((offset) => {
-                  const band = TIMEZONE_BANDS.find((b) => b.offset === offset);
+                  const band = findTimezoneBand(offset);
                   const solar = mounted ? formatBandSolarTime(effectiveDate, offset) : null;
                   const isWorkOverlap =
                     solar !== null && solar.hourFloat >= 9 && solar.hourFloat < 18;
-                  const isCurrent = offset === selectedOffset;
+                  const isCurrent = Math.abs(offset - selectedOffset) < 0.001;
 
                   return (
                     <div
@@ -1205,7 +1492,7 @@ export default function TimezoneGlobe() {
                             )}
                           </div>
                           <span className="text-[11px] text-zinc-500 truncate block">
-                            {band?.regionName}
+                            {band.regionName}
                           </span>
                         </div>
                         <span className="font-mono text-sm font-bold tabular-nums text-sky-300 shrink-0">
@@ -1227,32 +1514,32 @@ export default function TimezoneGlobe() {
               </div>
             ) : (
               <p className="text-xs text-zinc-500">
-                Pin any timezone band above to compare synchronized times side by side.
+                Pin any timezone above to compare synchronized times side by side.
               </p>
             )}
           </div>
         </div>
       </div>
 
-      {/* Full-Width 24-Band Vertical Meridian Strip */}
+      {/* Full-Width International Timezones Strip */}
       <div className="bg-zinc-950/80 border border-zinc-800 rounded-3xl p-4 sm:p-5 backdrop-blur-xl">
         <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
           <span className="text-xs font-mono font-semibold text-zinc-300 uppercase tracking-wider">
-            All 24 Vertical Meridian Slices (180°W → 0° → 180°E)
+            All International Standard Timezones (UTC-12 → UTC+14)
           </span>
           <span className="text-[11px] font-mono text-zinc-500">
-            Click any band to rotate globe to its meridian
+            Click any timezone to highlight its borders &amp; rotate globe
           </span>
         </div>
 
         <div className="flex gap-2 overflow-x-auto pb-2">
-          {TIMEZONE_BANDS.map((band) => {
+          {PRIMARY_TIMEZONE_BANDS.map((band) => {
             const solar = mounted ? formatBandSolarTime(effectiveDate, band.offset) : null;
-            const isSelected = band.offset === selectedOffset;
+            const isSelected = Math.abs(band.offset - selectedOffset) < 0.001;
             const isDaylight =
               solar !== null && solar.hourFloat >= 6 && solar.hourFloat < 18;
             const isPrime = band.offset === 0;
-            const isDateLine = band.offset === -12 || band.offset === 12;
+            const isDateLine = band.offset === -12 || band.offset === 12 || band.offset === 14;
 
             return (
               <button
@@ -1271,11 +1558,7 @@ export default function TimezoneGlobe() {
               >
                 <div className="flex items-center justify-between gap-1 mb-1">
                   <span className="text-[11px] font-mono font-bold">
-                    {band.offset === 0
-                      ? 'UTC 0'
-                      : band.offset > 0
-                        ? `+${band.offset}`
-                        : `${band.offset}`}
+                    {band.shortLabel}
                   </span>
                   <span
                     className={`w-2 h-2 rounded-full ${
@@ -1291,10 +1574,36 @@ export default function TimezoneGlobe() {
                   {solar ? solar.time24 : '--:--'}
                 </div>
                 <div className="text-[10px] font-mono text-zinc-500 mt-0.5 truncate">
-                  {band.centerLon === 0
-                    ? '0°'
-                    : `${Math.abs(band.centerLon).toFixed(0)}°${band.centerLon > 0 ? 'E' : 'W'}`}
+                  {band.regionName.split(',')[0].split('&')[0].trim()}
                 </div>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Quick Pills for Fractional International Standard Zones */}
+        <div className="mt-3 pt-3 border-t border-zinc-800/70 flex flex-wrap items-center gap-2">
+          <span className="text-[10px] font-mono uppercase tracking-wider text-zinc-500 mr-1">
+            Half &amp; Quarter-Hour Zones:
+          </span>
+          {FEATURED_FRACTIONAL_BANDS.map((band) => {
+            const solar = mounted ? formatBandSolarTime(effectiveDate, band.offset) : null;
+            const isSelected = Math.abs(band.offset - selectedOffset) < 0.001;
+            return (
+              <button
+                key={band.offset}
+                type="button"
+                onClick={() => handleSelectBand(band.offset)}
+                className={`px-2.5 py-1 rounded-xl text-[11px] font-mono border transition-all cursor-pointer flex items-center gap-1.5 ${
+                  isSelected
+                    ? 'bg-blue-600/25 border-blue-400 text-white'
+                    : 'bg-zinc-900/60 hover:bg-zinc-900 border-zinc-800 text-zinc-300'
+                }`}
+              >
+                <span className="font-bold text-amber-300">{formatOffsetShort(band.offset)}</span>
+                <span className="text-zinc-400 tabular-nums">
+                  {solar ? solar.time24 : '--:--'}
+                </span>
               </button>
             );
           })}
