@@ -53,6 +53,18 @@ export default function Home() {
             subtitle="Ableton Projects & Audio"
             href="/music"
           />
+          <ListItem
+            title="World Timezones"
+            subtitle="Interactive 3D Globe & Meridians"
+            href="/timezones"
+            icon={
+              <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="#0284c7" strokeWidth="1.8" xmlns="http://www.w3.org/2000/svg">
+                <circle cx="12" cy="12" r="9.5" />
+                <ellipse cx="12" cy="12" rx="4.2" ry="9.5" />
+                <path d="M12 2.5v19M2.5 12h19" />
+              </svg>
+            }
+          />
         </ul>
       </main>
 
